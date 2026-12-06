@@ -4,7 +4,7 @@
 
 🔗 **서비스 바로가기:** [dokilabs.com](https://dokilabs.com)
 
-> 제가 맡은 대화 서버의 소스를 [chat-svc/](chat-svc/)에 공개했습니다. 팀의 동의를 받아 2026-12-02 시점의 코드를 옮겼으며, 캐릭터 콘텐츠와 배포 설정은 싣지 않았습니다.
+> 서비스 코드는 팀이 비밀값과 내부 식별자를 지운 공개용 판으로 정리했고, 아래 [코드](#코드) 절의 네 저장소에서 커밋 이력과 함께 볼 수 있습니다. 제가 맡은 대화 서버는 읽는 순서를 붙여 [chat-svc/](chat-svc/)에도 두었습니다.
 
 [![chat-svc tests](https://github.com/johnhuh619/ping-ai-character-chat/actions/workflows/chat-svc-tests.yml/badge.svg)](https://github.com/johnhuh619/ping-ai-character-chat/actions/workflows/chat-svc-tests.yml)
 
@@ -37,7 +37,18 @@
 
 ## 코드
 
-대화 서버의 소스와 테스트는 [chat-svc/](chat-svc/)에 있습니다. 서버 소스 약 61,000줄과 테스트 파일 350개이며, 콘텐츠 없이 실행되는 테스트 2,205개가 이 저장소의 CI에서 돕니다.
+서비스는 저장소 네 개로 나뉘어 있습니다. 팀이 정리한 공개용 판을 그대로 옮겼고, 커밋 이력에서 작성자를 확인할 수 있습니다. 커밋 수는 병합 커밋을 뺀 값입니다.
+
+| 저장소 | 역할 | 제 커밋 / 전체 |
+|---|---|---:|
+| [doki-chat-svc](https://github.com/johnhuh619/doki-chat-svc) | 대화 서버. 캐릭터 대사 생성, 관계 평가, 챕터 정산을 맡습니다. 제가 담당했습니다. | 1,339 / 1,441 |
+| [doki-api-svc](https://github.com/johnhuh619/doki-api-svc) | 앱이 호출하는 API 서버. 인증, 결제, 통화 수명 주기를 맡습니다. 저는 대화 서버 연동, 대화 스트림 중계, 통화 수명 주기 부분을 주로 작성했습니다. | 251 / 728 |
+| [doki-backoffice](https://github.com/johnhuh619/doki-backoffice) | 운영 도구. 콘텐츠 발행과 평가 도구가 있습니다. | 99 / 193 |
+| [doki-frontend](https://github.com/johnhuh619/doki-frontend) | Android, iOS, 웹 클라이언트. 팀원이 담당했습니다. | 33 / 582 |
+
+### 대화 서버를 읽는 순서
+
+대화 서버의 소스와 테스트는 이 저장소의 [chat-svc/](chat-svc/)에도 있습니다. 2026-12-02 시점의 서버 소스 약 61,000줄과 테스트 파일 350개를 옮긴 것이며, 콘텐츠 없이 실행되는 테스트 2,205개가 이 저장소의 CI에서 돕니다.
 
 | 보고 싶은 것 | 위치 |
 |---|---|
