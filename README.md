@@ -4,7 +4,9 @@
 
 🔗 **서비스 바로가기:** [dokilabs.com](https://dokilabs.com)
 
-> 이 저장소는 프로젝트 소개용입니다. 서비스의 사업자가 본인과 상이하기 때문에 소스 코드는 공개하지 않습니다.
+> 제가 맡은 대화 서버의 소스를 [chat-svc/](chat-svc/)에 공개했습니다. 팀의 동의를 받아 2026-12-02 시점의 코드를 옮겼으며, 캐릭터 콘텐츠와 배포 설정은 싣지 않았습니다.
+
+[![chat-svc tests](https://github.com/johnhuh619/ping-ai-character-chat/actions/workflows/chat-svc-tests.yml/badge.svg)](https://github.com/johnhuh619/ping-ai-character-chat/actions/workflows/chat-svc-tests.yml)
 
 ## 시연 영상
 
@@ -32,6 +34,18 @@
 - 캐릭터 대화 생성과 관계 판정을 맡는 대화 서버(chat service) 설계 및 개발
 - 캐릭터·챕터 콘텐츠를 버전 단위로 관리하고 배포하는 체계 구축
 - 한국어·영어·일본어 다국어 콘텐츠 운영
+
+## 코드
+
+대화 서버의 소스와 테스트는 [chat-svc/](chat-svc/)에 있습니다. 서버 소스 약 61,000줄과 테스트 파일 350개이며, 콘텐츠 없이 실행되는 테스트 2,205개가 이 저장소의 CI에서 돕니다.
+
+| 보고 싶은 것 | 위치 |
+|---|---|
+| 읽는 순서와 주제별 파일 안내 | [chat-svc/README.md](chat-svc/README.md#먼저-읽을-곳) |
+| 공략도 계산과 챕터 정산 | [domain/relationship](chat-svc/src/relationship_quest_chat/domain/relationship), [settlement.py](chat-svc/src/relationship_quest_chat/domain/chapter/settlement.py) |
+| 평가 워커와 재시도 정책 | [assessment_worker](chat-svc/src/relationship_quest_chat/assessment_worker) |
+| PostgreSQL 저장소 계층 | [adapters/storage/postgres](chat-svc/src/relationship_quest_chat/adapters/storage/postgres) |
+| 원본과 다른 점, 기여 구분 | [chat-svc/SNAPSHOT.md](chat-svc/SNAPSHOT.md) |
 
 ## 핵심 설계
 

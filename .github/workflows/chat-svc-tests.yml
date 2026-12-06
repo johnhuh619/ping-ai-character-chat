@@ -1,0 +1,39 @@
+name: chat-svc tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "chat-svc/**"
+      - ".github/workflows/chat-svc-tests.yml"
+  pull_request:
+    paths:
+      - "chat-svc/**"
+      - ".github/workflows/chat-svc-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: chat-svc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.28"
+          enable-cache: true
+          cache-dependency-glob: "chat-svc/uv.lock"
+
+      # 락파일 그대로 설치한다.
+      - run: uv sync --frozen
+
+      - run: uv run ruff check .
+
+      # 콘텐츠와 PostgreSQL 없이 도는 범위. 건너뛰는 테스트는 chat-svc/SNAPSHOT.md 참고.
+      - run: uv run pytest -q -m 'not pg and not capacity_probe'

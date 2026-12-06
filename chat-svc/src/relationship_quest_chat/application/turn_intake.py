@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from typing import Any
+
+from relationship_quest_chat.application.chapter_generation import SplitOutputInvalidAfterRepair
+from relationship_quest_chat.application.chapter_runtime import ChapterRuntimeViolation
+from relationship_quest_chat.application.collaborators import ChapterSettlement
+from relationship_quest_chat.application.errors import (
+    ChapterNotActive,
+    GenerationFailure,
+    RuntimeUseCaseError,
+    SafetyEvaluationFailed,
+    SafetyPolicyBlocked,
+)
+from relationship_quest_chat.application.run_handle import RunHandle
+from relationship_quest_chat.application.run_query import RunQuery
+from relationship_quest_chat.application.run_support import (
+    DEFAULT_LOCAL_USER_ID,
+    RunRecord,
+    _stored_dialogue,
+    dialogue_mood,
+    history_with_opening,
+)
+from relationship_quest_chat.application.safety import SafetyAction, SafetyPolicy
+from relationship_quest_chat.domain.chapter.models import ChapterStatus
+from relationship_quest_chat.domain.chapter.proposal_router import (
+    FinalProposalRouter,
+    ProposalRoute,
+)
+from relationship_quest_chat.domain.chapter.router_registry import router_for
+from relationship_quest_chat.domain.prompting.split import DialoguePromptInput
+from relationship_quest_chat.domain.turn_output import (
+    GenerationAttemptDisposition,
+    GenerationStatus,
+    public_generation_status,
+)
+from relationship_quest_chat.operations.events import emit_operational_event
+from relationship_quest_chat.ports.author import AuthorClientError
+from relationship_quest_chat.ports.chapter_run_repository import (
+    GenerationInProgress,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+
+class TurnIntake:
+    def __init__(
+        self,
+        handle: RunHandle,
+        query: RunQuery,
+        *,
+        settlement: ChapterSettlement,
+        safety_policy: SafetyPolicy,
+    ) -> None:
+        self._handle = handle
+        self._query = query
+        self._settlement = settlement
+        self._safety_policy = safety_policy
+        self._ch1_router = FinalProposalRouter()
+
+    def accept_message(
+        self,
+        run_id: str,
+        user_message: str,
+        *,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
+        client_message_id: str | None = None,
+        tts_client_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate one turn request and accept it without generating anything.
+
+        This path used to enqueue a `WORKER`/`PENDING` generation job. The process that
+        claimed those jobs is gone, so the row was never picked up — and because
+        `PENDING` counts as active, it also blocked the live inline path from generating
+        on the same run. Acceptance now stops at ownership, input and safety checks;
+        dialogue is produced only by `POST /v1/runs/{runId}/messages:stream`.
+
+        `tts_client_id` is still accepted and still rejected when the run is text-only,
+        but nothing carries it any further on this path.
+        """
+
+        self._handle.require(run_id, user_id=user_id)
+        message = user_message.strip()
+        if not message:
+            raise RuntimeUseCaseError("userMessage must not be empty")
+        message_id = client_message_id.strip() if client_message_id is not None else ""
+        if not message_id:
+            # HTTP missing/blank is rejected by SendMessageBody before this path.
+            # Non-HTTP callers must supply a stable key so retries can resume the same job.
+            raise RuntimeUseCaseError("clientMessageId must not be empty")
+        try:
+            safety_decision = self._safety_policy.evaluate_input(message)
+        except Exception as exc:
+            raise SafetyEvaluationFailed() from exc
+        if safety_decision.action is SafetyAction.BLOCK:
+            assert safety_decision.reason_code is not None
+            raise SafetyPolicyBlocked(safety_decision.reason_code)
+        return {"runId": run_id}
+
+    def accept_opening(
+        self,
+        run_id: str,
+        *,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
+        client_message_id: str | None = None,
+        tts_client_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist or replay the singleton turn-zero opening request.
+
+        An opening has no user text, input-safety decision, assessment admission, or
+        turn-budget cost. The repository owns singleton/retry/window fencing.
+        """
+
+        self._handle.require(run_id, user_id=user_id)
+        message_id = client_message_id.strip() if client_message_id is not None else ""
+        if not message_id:
+            raise RuntimeUseCaseError("clientMessageId must not be empty")
+        channel = tts_client_id.strip() if tts_client_id is not None else None
+        if tts_client_id is not None and not channel:
+            raise RuntimeUseCaseError("ttsClientId must not be empty")
+        started = self._handle._repository.enqueue_opening_attempt(
+            run_id,
+            message_id,
+            tts_client_id=channel,
+        )
+        job = started.job
+        if started.disposition is GenerationAttemptDisposition.READY_REPLAY:
+            emit_operational_event(
+                LOGGER,
+                "generation.replayed",
+                executionMode="worker",
+                resolution="ready",
+                attempt=job.attempts,
+            )
+        elif started.disposition is GenerationAttemptDisposition.FAILED_REPLAY:
+            emit_operational_event(
+                LOGGER,
+                "generation.replayed",
+                executionMode="worker",
+                resolution="failed",
+                attempt=job.attempts,
+            )
+        elif job.attempts > 1:
+            emit_operational_event(
+                LOGGER,
+                "generation.retry",
+                executionMode="worker",
+                attempt=job.attempts,
+            )
+        else:
+            # READY_SPEAK(준비된 첫 마디를 이 회선에 읽어 줘야 함)도 여기다 — 워커 모드는 준비된
+            # 턴을 잡지 않으므로 그 발화는 회선으로 나가지 않는다(배포는 inline 모드다; 워커 모드의
+            # 첫 마디 발화는 미지원).
+            emit_operational_event(
+                LOGGER,
+                "generation.accepted",
+                executionMode="worker",
+                attempt=job.attempts,
+            )
+        return {
+            "runId": run_id,
+            "generationJobId": job.job_id,
+            "status": public_generation_status(job.status),
+        }
+
+    def send_message(
+        self,
+        run_id: str,
+        user_message: str,
+        *,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
+        client_message_id: str | None = None,
+        on_sentence: Callable[[str], None] | None = None,
+        allow_terminal_route: bool = True,
+    ) -> dict[str, Any]:
+        rec = self._handle.require(run_id, user_id=user_id)
+        if client_message_id is not None:
+            # 스펙 §4.1: 같은 run에서 같은 clientMessageId 재요청은 새 턴을 만들지 않고
+            # 저장된 결과를 재반환한다. This check is **first** — ahead of the
+            # derived-recovery branches below — because a duplicate request must
+            # consume nothing at all, and each of those branches spends a provider
+            # call (and can raise a 502 the client would then see for a turn that
+            # already succeeded). A resend is the
+            # client telling us it never saw the answer, not new work; whatever the
+            # run still owes itself is driven by the *next* distinct message, which
+            # re-enters those branches unchanged.
+            replay = self.replay(rec, client_message_id)
+            if replay is not None:
+                return replay
+        if rec.pending_final:
+            # A prior send already committed the final proposal and settled it, but
+            # the final dialogue generation itself failed. Re-sending ANY message
+            # (its content is irrelevant) retries only that generation — the chapter
+            # is RESOLVING, not ACTIVE, so routing/turn-limit checks below must not
+            # run for this call. The retry's own `client_message_id` (if any) is what
+            # the completed FINAL row will carry: the failed attempt never reached
+            # `record_completion`, so no key was stored and this one is free to land.
+            return self._settlement.retry_final(rec, client_message_id=client_message_id)
+        # There is deliberately no exhausted-turn-budget recovery branch here. A run
+        # that spent its budget is RESOLVING with no proposal and no settlement, and
+        # that state is not a strand — it is the run waiting for the api-server-owned
+        # `/finalize`, which owns the settlement decision. An eleventh message must
+        # therefore fall through to the not-ACTIVE guard below rather than judging the
+        # chapter on this call's behalf.
+
+        snap = rec.snapshot
+        if snap.status is not ChapterStatus.ACTIVE:
+            raise ChapterNotActive("CHAPTER_NOT_ACTIVE")
+        message = user_message.strip()
+        if not message:
+            raise RuntimeUseCaseError("userMessage must not be empty")
+
+        opening_job = self._handle._repository.opening_generation_job(run_id)
+        if opening_job is not None and opening_job.status in {
+            GenerationStatus.PENDING,
+            GenerationStatus.GENERATING_TEXT,
+            GenerationStatus.TEXT_COMMITTED,
+            GenerationStatus.PREPARING_TURN_OUTPUT,
+        }:
+            raise GenerationInProgress(f"generation already active for run: {run_id}")
+
+        route_decision = self._route(rec, message) if allow_terminal_route else None
+
+        if route_decision is not None and route_decision.route is ProposalRoute.FINAL_PROPOSAL:
+            # The terminal turn carries the key too, but through a different port
+            # method: its `dialogue_turns` row is written by `record_completion`'s diff
+            # (`commit_turn` never runs for a proposal), so the key travels down to
+            # `_complete_final`.
+            return self._settlement.handle_final(
+                rec,
+                message,
+                route_decision.evidence or message,
+                client_message_id=client_message_id,
+            )
+
+        # NORMAL — real split pipeline dialogue + assessment, real runtime commit/project
+        assert rec.pipeline is not None
+        persisted_before = snap
+
+        history = history_with_opening(snap)
+        dialogue_input = DialoguePromptInput(
+            chapter_key=snap.contract.chapter_key,
+            scene_key=snap.contract.scene_key,
+            meeting_context=rec.meeting_context,
+            history=history,
+            current_user_message=message,
+            prior_chapter_transcripts=rec.prior_archives,
+            user_display_name=self._handle._pipeline_factory.user_display_name,
+            mood=dialogue_mood(snap),
+        )
+        try:
+            generated_dialogue = rec.pipeline.generate_dialogue(
+                persona=rec.persona,
+                prompt_input=dialogue_input,
+                on_sentence=on_sentence,
+            )
+        except (SplitOutputInvalidAfterRepair, AuthorClientError) as exc:
+            raise GenerationFailure(stage="DIALOGUE", turn_unchanged=True) from exc
+        dialogue = generated_dialogue.dialogue
+
+        try:
+            snap = self._handle._runtime.commit_dialogue(
+                snap,
+                user_message=message,
+                character_dialogue=dialogue,
+            )
+        except ChapterRuntimeViolation as exc:
+            raise RuntimeUseCaseError(str(exc)) from exc
+        # The dialogue turn is committed from here on — an assessment failure below
+        # must not roll this back.
+        rec.state_version = self._handle._repository.commit_turn(
+            rec.run_id,
+            expected_state_version=rec.state_version,
+            before=persisted_before,
+            after=snap,
+            # Stored with the turn (partial-unique per run), so the replay lookup at the
+            # top of this method can find it — including after a restart.
+            client_message_id=client_message_id,
+            # The assessment job is written in this same transaction (spec §6): the job
+            # is born with the dialogue, so "committed but never assessed" is not a
+            # reachable state.
+            # assessment 계약이 없는 챕터(자유 통화)는 잡을 만들지 않는다.
+            enqueue_assessment=(
+                True
+                if rec.chapter_content is None
+                else rec.chapter_content.prompt_bundle.assessment is not None
+            ),
+        )
+        rec.snapshot = snap
+        return self._enqueued_turn_dto(rec, dialogue=dialogue)
+
+    def _enqueued_turn_dto(
+        self, rec: RunRecord, *, dialogue: str
+    ) -> dict[str, Any]:
+        """The answer to a normal turn: dialogue now, assessment later.
+
+        `reaction=None` is the whole point — this call assessed nothing, and inventing a
+        reaction from the last projected turn would report another turn's movement as
+        this one's.
+
+        The exhausting tenth turn is not special here either: it waits for no barrier
+        and settles nothing — no ordinary turn does. Blocking on the outbox
+        would delay the one reply the user is waiting for in order to decide something
+        this call does not own; `/finalize` runs the barrier and the settlement when
+        api-server asks for them.
+        """
+
+        dto = self._query._dto(
+            rec,
+            character_dialogue=dialogue,
+            route="NORMAL_CHAT",
+            reaction=None,
+        )
+        return dto
+
+    def replay(self, rec: RunRecord, client_message_id: str) -> dict[str, Any] | None:
+        """The stored answer for an already-committed `client_message_id`, or None.
+
+        Consumes nothing: no provider call, no turn, no state transition. The body is
+        the run's **current** state plus that turn's stored character line, so a resend
+        of a turn that has been assessed (or of a proposal whose chapter has since
+        settled) reports what the run looks like now rather than replaying a stale
+        snapshot — the client asked "what happened to my message", and this is it.
+        """
+
+        turn_no = self._handle._repository.find_client_message_turn(rec.run_id, client_message_id)
+        if turn_no is None:
+            return None
+        dialogue = _stored_dialogue(rec.snapshot, turn_no)
+        if dialogue is None:
+            # The mapping names a turn the snapshot does not have. Not reachable through
+            # this store (the key is written in the same `commit_turn` that appends the
+            # turn), so proceeding would be guesswork on inconsistent storage — refuse
+            # instead of committing a second turn for the same client message.
+            raise RuntimeUseCaseError(
+                f"client_message_id {client_message_id} maps to unknown turn {turn_no}"
+            )
+        return self._query._dto(
+            rec,
+            character_dialogue=dialogue,
+            route="IDEMPOTENT_REPLAY",
+            reaction=None,
+        )
+
+    def _route(self, rec: RunRecord, message: str):
+        snap = rec.snapshot
+        # 종료 행동이 없는 챕터(자유 통화)는 라우팅할 터미널이 없다.
+        if snap.contract.terminal_action is None:
+            return None
+        if rec.chapter_content is not None:
+            display_name = rec.character_display_name or getattr(rec.persona, "display_name", None)
+            router = router_for(
+                snap.contract.terminal_action,
+                activity=rec.chapter_content.activity,
+                character_display_name=display_name,
+            )
+            expected = rec.chapter_content.definition.terminal.router_version
+            if router.version != expected:
+                raise RuntimeUseCaseError(
+                    f"router version differs from chapter pin: {router.version} != {expected}"
+                )
+            return router.route(message)
+        try:
+            router = router_for(snap.contract.terminal_action)
+            return router.route(message)
+        except Exception:
+            return self._ch1_router.route(message)

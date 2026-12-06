@@ -1,0 +1,31 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+.env
+.env.*
+!.env.example
+!.env.chat.example
+!.env.eval.example
+dist/
+build/
+*.egg-info/
+evaluation-runs/
+_workspace/pdf-five-character-live-*/
+
+# 에이전트 worktree — add -A로 nested 체크아웃이 커밋되는 사고 방지
+.claude/worktrees/
+.worktrees/
+
+# 조사용 임시 자료 — 제3자 논문 PDF 등 재배포 권리가 없는 파일이 섞인다
+tmp/
+
+# 브라우저 자동화 세션 잔해(콘솔 로그·접근성 스냅샷)
+.playwright-mcp/
+
+# 제3자 콘텐츠 분석 노트(유튜브 자막 재구성 등) — 로컬 보관, 재배포하지 않는다
+docs/research/
+
+# SDD 컨트롤러 스크래치 (superpowers subagent-driven-development)
+.superpowers/

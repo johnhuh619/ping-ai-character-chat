@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from relationship_quest_chat.adapters.content.chapter_files import load_chapter_assets
+from relationship_quest_chat.domain.chapter.template_assets import parse_chapter_assets
+from tests.support.paths import REPO_ROOT
+
+REPO = REPO_ROOT
+_UNUSED_DIGEST = "0" * 64
+
+
+def test_load_chapter_assets_raises_for_unknown_chapter_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no chapter asset file found"):
+        load_chapter_assets("SOME_UNKNOWN_CHAPTER", directory=tmp_path)
+
+
+def test_load_chapter_assets_loads_first_date_musical_v1() -> None:
+    assets = load_chapter_assets("FIRST_DATE_MUSICAL")
+
+    assert assets.chapter_asset_id == "first-date-musical-context-v1"
+    assert assets.chapter_key == "FIRST_DATE_MUSICAL"
+    assert len(assets.activity_candidates) == 2
+    default_candidates = [
+        candidate for candidate in assets.activity_candidates if candidate.is_default
+    ]
+    assert len(default_candidates) == 1
+    assert {candidate.candidate_id for candidate in assets.activity_candidates} == {
+        "moonlight-library",
+        "glass-city",
+    }
+
+
+def test_load_chapter_assets_loads_some_date_yajang_v1() -> None:
+    """Ch3's assets carry no activity candidates (nothing is chosen in this chapter) but
+    do carry a relationship canon, so `ChapterPromptAssets.__post_init__`'s
+    exactly-one-default rule must stay satisfied by the empty-candidates path."""
+    assets = load_chapter_assets("SOME_DATE_YAJANG")
+
+    assert assets.chapter_asset_id == "some-date-yajang-context-v1"
+    assert assets.chapter_key == "SOME_DATE_YAJANG"
+    assert assets.activity_candidates == ()
+    assert assets.relationship_canon != ()
+    joined = " ".join(assets.scene_facts)
+    assert "야장" in joined
+    # 취기 절제: the scene canon must forbid glamorizing heavy drinking outright.
+    # (이 legacy 자산은 causal-challenge 데이터셋 digest에 고정돼 있어 fact/boundary
+    # 분리를 적용하지 않았다 — 제약이 아직 sceneFacts 안에 있다.)
+    assert "과음" in joined
+
+
+def test_load_chapter_assets_matches_by_chapter_id_field_not_filename(tmp_path: Path) -> None:
+    first_meeting_payload = {
+        "chapterAssetId": "synthetic-first-meeting-v1",
+        "chapterId": "SYNTHETIC_FIRST_MEETING",
+        "sceneFacts": ["synthetic first-meeting scene fact"],
+        "relationshipCanon": [],
+        "activityCandidates": [],
+    }
+    first_date_payload = {
+        "chapterAssetId": "synthetic-first-date-v1",
+        "chapterId": "SYNTHETIC_FIRST_DATE",
+        "sceneFacts": ["synthetic first-date scene fact"],
+        "relationshipCanon": ["synthetic canon fact"],
+        "activityCandidates": [
+            {
+                "candidateId": "synthetic-candidate",
+                "title": "Synthetic Candidate",
+                "canon": "synthetic candidate canon",
+                "isDefault": True,
+            }
+        ],
+    }
+    # Deliberately misleading filenames so the test proves the match is by the
+    # `chapterId` field inside the JSON, not by filename convention.
+    (tmp_path / "zz-not-first-date.json").write_text(
+        json.dumps(first_meeting_payload), encoding="utf-8"
+    )
+    (tmp_path / "aa-not-first-meeting.json").write_text(
+        json.dumps(first_date_payload), encoding="utf-8"
+    )
+
+    resolved = load_chapter_assets("SYNTHETIC_FIRST_DATE", directory=tmp_path)
+
+    assert resolved.chapter_asset_id == "synthetic-first-date-v1"
+    assert resolved.scene_facts == ("synthetic first-date scene fact",)
+    assert resolved.relationship_canon == ("synthetic canon fact",)
+    assert len(resolved.activity_candidates) == 1
+    assert resolved.activity_candidates[0].candidate_id == "synthetic-candidate"
+
+
+def test_load_chapter_assets_refuses_an_ambiguous_chapter_id(tmp_path: Path) -> None:
+    """한 chapterId를 여러 파일이 가지면(= FREE_CHAT 배경) 조용히 하나를 고르지 않는다."""
+
+    for name, asset_id in (("a.json", "call-club-r1"), ("b.json", "call-lounge-r1")):
+        (tmp_path / name).write_text(
+            json.dumps(
+                {
+                    "chapterAssetId": asset_id,
+                    "chapterId": "SYNTHETIC_VIDEO_CALL",
+                    "sceneFacts": ["synthetic scene fact"],
+                    "relationshipCanon": [],
+                    "activityCandidates": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    with pytest.raises(ValueError, match="multiple chapter asset files found") as error:
+        load_chapter_assets("SYNTHETIC_VIDEO_CALL", directory=tmp_path)
+
+    assert "a.json" in str(error.value)
+    assert "b.json" in str(error.value)
+
+
+def _is_unpublished_en_draft(path: Path, payload: dict) -> bool:
+    """locale 메타데이터가 없는 과거 미발행 EN 초안. 현재 파서 스펙보다 오래됐다."""
+
+    return bool(re.search(r"-en-r[0-9]+[.]json$", path.name)) and payload.get("locale") != "en"
+
+
+def test_parse_chapter_assets_matches_the_file_loader_for_every_shipped_asset() -> None:
+    """파일 IO를 벗긴 순수 파서가 로더와 같은 스펙을 만든다 — Phase 2의 pg adapter가
+    같은 함수를 재사용해도 data/와 byte 동일한 결과를 내는 근거다(설계 §8.1).
+
+    기대값을 고정 목록으로 적지 않고 data/chapters를 그대로 읽는다. 자산 revision을
+    추가하거나 캐릭터·언어를 늘려도 이 테스트는 고칠 필요가 없다."""
+
+    by_chapter: dict[str, list[tuple[Path, dict]]] = {}
+    for path in sorted((REPO / "data" / "chapters").glob("*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        by_chapter.setdefault(payload["chapterId"], []).append((path, payload))
+
+    single_checked = 0
+    ambiguous_checked = 0
+    for chapter_id, files in by_chapter.items():
+        for path, payload in files:
+            if _is_unpublished_en_draft(path, payload):
+                continue
+            parsed = parse_chapter_assets(payload["chapterAssetId"], payload, _UNUSED_DIGEST)
+            assert parsed.chapter_asset_id == payload["chapterAssetId"], path.name
+        if len(files) == 1:
+            _, payload = files[0]
+            parsed = parse_chapter_assets(payload["chapterAssetId"], payload, _UNUSED_DIGEST)
+            assert parsed == load_chapter_assets(chapter_id)
+            single_checked += 1
+        else:
+            # 여러 revision·배경·언어를 가진 자산은 chapterId만으로 고를 수 없다 — 로더가
+            # 조용히 하나를 집는 대신 멈춘다. 실제 선택자는 definition의 revision 참조다.
+            with pytest.raises(ValueError, match="multiple chapter asset files found"):
+                load_chapter_assets(chapter_id)
+            ambiguous_checked += 1
+    # 두 갈래를 모두 실제로 지났는지만 본다. 수량은 콘텐츠가 정한다.
+    assert single_checked and ambiguous_checked
+
+
+def test_parse_chapter_assets_rejects_a_key_that_is_not_the_chapter_asset_id() -> None:
+    """`chapterAssetId`는 이 설계에서 처음으로 revision 식별자가 된다 — 오타를 잡는
+    방어선이 이 검사뿐이다(설계 §5.3·§14-4)."""
+
+    payload = {
+        "chapterAssetId": "first-date-musical-context-v1",
+        "chapterId": "FIRST_DATE_MUSICAL",
+        "sceneFacts": ["장면 사실"],
+        "relationshipCanon": ["관계 정본"],
+        "activityCandidates": [],
+    }
+
+    with pytest.raises(ValueError, match="chapter asset key"):
+        parse_chapter_assets("first-date-musical-context-v2", payload, _UNUSED_DIGEST)
+
+
+def test_parse_chapter_assets_still_enforces_the_exact_field_set() -> None:
+    payload = {
+        "chapterAssetId": "synthetic-context-v1",
+        "chapterId": "SYNTHETIC",
+        "sceneFacts": ["장면 사실"],
+        "relationshipCanon": [],
+        "activityCandidates": [],
+        "unexpectedField": 1,
+    }
+
+    with pytest.raises(ValueError, match="chapter asset fields differ"):
+        parse_chapter_assets("synthetic-context-v1", payload, _UNUSED_DIGEST)
